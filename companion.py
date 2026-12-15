@@ -3,6 +3,7 @@ from pathlib import Path
 import questionary
 from rich.panel import Panel
 from rich.markdown import Markdown
+from rich.markup import escape
 from config import BASE_DIR, console, ask_with_resume, confirm_exit
 from i18n import t
 from workspace_utils import (
@@ -13,6 +14,9 @@ from workspace_utils import (
     ground_and_validate_spec,
     log_agent_trace,
 )
+
+
+EMPTY_REPLY = "(The model returned an empty reply. Rephrase your message, or press empty Enter to continue.)"
 
 
 def load_companion_rules() -> str:
@@ -44,7 +48,7 @@ def run_companion_chat(companion_llm, workspace_dir: Path, is_revision: bool = F
                 t0 = time.perf_counter()
                 raw_init = str(companion_llm.call(init_prompt))
                 elapsed = time.perf_counter() - t0
-                init_reply = clean_model_reply(raw_init)
+                init_reply = clean_model_reply(raw_init) or EMPTY_REPLY
                 log_agent_trace(workspace_dir, "00_chat_init", "COMPANION", init_prompt, raw_init, init_reply, elapsed)
                 history.append(f"Companion: {init_reply}")
                 console.print(Panel(Markdown(init_reply), title=f"Companion ({elapsed:.2f}s)", border_style="cyan"))
@@ -72,7 +76,7 @@ def run_companion_chat(companion_llm, workspace_dir: Path, is_revision: bool = F
                 t0 = time.perf_counter()
                 raw_reply = str(companion_llm.call(prompt))
                 elapsed = time.perf_counter() - t0
-                reply = clean_model_reply(raw_reply)
+                reply = clean_model_reply(raw_reply) or EMPTY_REPLY
                 log_agent_trace(workspace_dir, "00_chat_turn", "COMPANION", prompt, raw_reply, reply, elapsed)
                 history.append(f"Companion: {reply}")
                 console.print(Panel(Markdown(reply), title=f"Companion ({elapsed:.2f}s)", border_style="cyan"))
@@ -108,9 +112,9 @@ def build_structured_prd(companion_llm, workspace_dir: Path, idea: str, gathered
     log_agent_trace(workspace_dir, "00_spec_json", "COMPANION", prompt, raw_spec, grounded["raw_prd"], elapsed)
 
     summary_lines = [
-        f"**Goal:** {grounded['goal']}",
+        f"**Goal:** {escape(str(grounded['goal']))}",
         f"**Fast-Track Mode:** {'Active (Direct Coding)' if grounded['is_small_fix'] else 'Inactive (Full Architecture)'}",
-        f"**Verified Target Files:** {', '.join(c['target_file'] for c in grounded['verified_changes']) or 'New Project Files'}"
+        f"**Verified Target Files:** {escape(', '.join(c['target_file'] for c in grounded['verified_changes']) or 'New Project Files')}"
     ]
     console.print(Panel("\n".join(summary_lines), title=f"Verified Technical Package ({elapsed:.2f}s)", border_style="green"))
     return grounded

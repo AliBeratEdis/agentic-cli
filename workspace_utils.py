@@ -4,15 +4,92 @@ import ast
 import sys
 import json
 import time
+import fnmatch
 import shutil
+import tempfile
 import subprocess
 from pathlib import Path
 from rich.markup import escape
 from config import console
 
-SENSITIVE_PATTERNS = {".env", ".pem", ".key", "id_rsa", "id_ed25519", "secrets"}
 IGNORED_DIRS = {".git", "node_modules", ".idea", ".expo", "__pycache__", ".venv", "venv", "archive", ".studio_logs"}
 NON_CODE_EXTS = {".json", ".md", ".txt", ".yml", ".yaml", ".toml", ".ini", ".env", ".csv", ".png", ".jpg", ".jpeg", ".webp", ".svg"}
+
+SENSITIVE_NAME_PATTERNS = (
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore",
+    "id_rsa*", "id_ed25519*", "id_ecdsa*", "secrets.*", "secret.*", "credentials*",
+    ".npmrc", ".netrc", ".pypirc", "service-account*.json",
+)
+TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
+REDACTION_PLACEHOLDER = "***REDACTED_SECRET***"
+REDACT_SECRETS = os.getenv("ARCH_REDACT_SECRETS", "1") != "0"
+
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL)
+_TOKEN_RES = [
+    re.compile(p)
+    for p in (
+        r"sk-[A-Za-z0-9_\-]{20,}",
+        r"AKIA[0-9A-Z]{16}",
+        r"gh[pousr]_[A-Za-z0-9]{30,}",
+        r"xox[baprs]-[A-Za-z0-9\-]{10,}",
+        r"AIza[0-9A-Za-z_\-]{35}",
+    )
+]
+_ASSIGN_RE = re.compile(r"""(?i)((?:api[_-]?key|secret|token|passw(?:or)?d)[\w-]*\s*[:=]\s*)(['"])([^'"\s]{8,})\2""")
+
+SAFE_ENV_KEYS = {
+    "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "PATHEXT",
+    "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "PYTHONIOENCODING",
+}
+
+DEFAULT_WORKSPACE_GITIGNORE = "node_modules/\n.expo/\n.venv/\nvenv/\n__pycache__/\n.studio_logs/\n.env\n.env.*\n"
+
+
+def normalize_rel(path: str) -> str:
+    p = (path or "").strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def validate_path(workspace_dir: Path, relative_path: str) -> Path:
+    root = workspace_dir.resolve()
+    target = (root / normalize_rel(relative_path)).resolve()
+    if target != root and not target.is_relative_to(root):
+        raise PermissionError("Access denied: Path is outside the allowed workspace.")
+    return target
+
+
+def is_sensitive_file(path: str) -> bool:
+    name = Path(normalize_rel(str(path))).name.lower()
+    if not name or name.endswith(TEMPLATE_SUFFIXES):
+        return False
+    return any(fnmatch.fnmatch(name, pat) for pat in SENSITIVE_NAME_PATTERNS)
+
+
+def redact_secrets(text: str) -> str:
+    if not REDACT_SECRETS or not text:
+        return text
+    text = _PRIVATE_KEY_RE.sub(REDACTION_PLACEHOLDER, text)
+    for rx in _TOKEN_RES:
+        text = rx.sub(REDACTION_PLACEHOLDER, text)
+    return _ASSIGN_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTION_PLACEHOLDER}{m.group(2)}", text)
+
+
+def read_context_file(path: Path, limit: int) -> tuple[str, bool]:
+    if is_sensitive_file(path.name):
+        return "(sensitive file - content hidden)", False
+    text = path.read_text(encoding="utf-8")
+    return redact_secrets(text)[:limit], len(text) > limit
+
+
+def _is_ignored(workspace_dir: Path, p: Path) -> bool:
+    try:
+        parts = p.relative_to(workspace_dir).parts
+    except ValueError:
+        parts = p.parts
+    return any(part in IGNORED_DIRS for part in parts)
+
 
 def log_agent_trace(workspace_dir: Path, stage: str, agent_name: str, prompt: str, raw_response: str, cleaned_response: str, elapsed: float):
     log_dir = workspace_dir / ".studio_logs"
@@ -42,46 +119,14 @@ def clean_model_reply(raw_text: str) -> str:
     cleaned = re.sub(r"<\|/?thought\|>", "", cleaned).strip()
     return cleaned
 
-def normalize_rel(p: str) -> str:
-    p = p.strip().replace("\\", "/")
-    while p.startswith("./"):
-        p = p[2:]
-    return p
-
-def is_ignored_or_sensitive(file_path: Path, workspace_dir: Path) -> bool:
-    try:
-        rel_parts = file_path.resolve().relative_to(workspace_dir.resolve()).parts
-    except ValueError:
-        return True
-
-    if any(part in IGNORED_DIRS for part in rel_parts):
-        return True
-
-    name_lower = file_path.name.lower()
-    if any(name_lower.startswith(s) or name_lower.endswith(s) for s in SENSITIVE_PATTERNS):
-        return True
-    return False
-
-def validate_path(workspace_dir: Path, rel_path: str) -> Path:
-    clean_rel = normalize_rel(rel_path)
-    if not clean_rel or clean_rel.startswith("/") or ".." in Path(clean_rel).parts:
-        raise ValueError(f"Invalid or unsafe path: {rel_path}")
-
-    ws_resolved = workspace_dir.resolve()
-    target = (ws_resolved / clean_rel).resolve()
-
-    if not target.is_relative_to(ws_resolved):
-        raise ValueError(f"Path traversal blocked: {rel_path}")
-    return target
-
 
 def get_all_workspace_files(workspace_dir: Path) -> list[str]:
     ignored_files = {"package-lock.json", "yarn.lock", ".Rhistory"}
     return sorted([
-        str(p.relative_to(workspace_dir))
+        p.relative_to(workspace_dir).as_posix()
         for p in workspace_dir.rglob("*")
         if p.is_file()
-        and not is_ignored_or_sensitive(p, workspace_dir)
+        and not _is_ignored(workspace_dir, p)
         and p.name not in ignored_files
     ])
 
@@ -100,34 +145,36 @@ def _resolve_import_to_workspace_file(workspace_dir: Path, source_file: str, imp
         candidate = Path(str(base.resolve()) + ext)
         if candidate.exists() and candidate.is_file():
             try:
-                return str(candidate.relative_to(workspace_dir.resolve()))
+                return candidate.relative_to(workspace_dir.resolve()).as_posix()
             except ValueError:
                 return ""
     return ""
+
 
 def is_source_code_file(file_path: str) -> bool:
     suffix = Path(file_path).suffix.lower()
     return bool(suffix) and suffix not in NON_CODE_EXTS
 
+
 def build_export_contracts(workspace_dir: Path, target_file: str, relevant_files: list[str] | None = None) -> str:
     if not is_source_code_file(target_file):
         return ""
 
-    clean_target = normalize_rel(target_file)
+    target_norm = normalize_rel(target_file)
     allowed = set()
     for rf in (relevant_files or []):
         clean = normalize_rel(rf)
-        if clean and clean != clean_target:
+        if clean and clean != target_norm:
             allowed.add(clean)
 
-    target_path = workspace_dir / clean_target
+    target_path = workspace_dir / target_norm
     if target_path.exists() and target_path.is_file():
         try:
             content = target_path.read_text(encoding="utf-8")
             import_re = re.compile(r"""(?:import\s+.*?\s+from\s+|require\()\s*['"](\.[^'"]+)['"]""")
             for imp_path in import_re.findall(content):
-                resolved = _resolve_import_to_workspace_file(workspace_dir, clean_target, imp_path)
-                if resolved and resolved != clean_target:
+                resolved = _resolve_import_to_workspace_file(workspace_dir, target_norm, imp_path)
+                if resolved and resolved != target_norm:
                     allowed.add(resolved)
         except Exception:
             pass
@@ -138,7 +185,7 @@ def build_export_contracts(workspace_dir: Path, target_file: str, relevant_files
     sig_prefixes = ("export ", "def ", "class ", "async def ", "pub fn ", "pub struct ", "func ")
     contracts = []
     for f in sorted(allowed):
-        if not is_source_code_file(f):
+        if not is_source_code_file(f) or is_sensitive_file(f):
             continue
         p = workspace_dir / f
         if not p.exists():
@@ -155,10 +202,11 @@ def build_export_contracts(workspace_dir: Path, target_file: str, relevant_files
 
 
 def build_relative_import_cheatsheet(workspace_dir: Path, target_file: str) -> str:
-    target_dir = (workspace_dir / target_file).parent
+    target_norm = normalize_rel(target_file)
+    target_dir = (workspace_dir / target_norm).parent
     lines = []
     for f in get_all_workspace_files(workspace_dir):
-        if f == target_file or not f.endswith((".js", ".jsx", ".ts", ".tsx")):
+        if f == target_norm or not f.endswith((".js", ".jsx", ".ts", ".tsx")):
             continue
         rel = os.path.relpath(workspace_dir / f, target_dir)
         rel_no_ext = re.sub(r"\.(js|jsx|ts|tsx)$", "", rel).replace("\\", "/")
@@ -168,22 +216,29 @@ def build_relative_import_cheatsheet(workspace_dir: Path, target_file: str) -> s
     return "\n".join(lines) if lines else "No local JS/TS modules available."
 
 
-def resolve_real_workspace_path(workspace_dir: Path, target_file: str, is_existing_target: bool = False) -> str:
-    clean_target = normalize_rel(target_file)
-    exact_path = validate_path(workspace_dir, clean_target)
+def resolve_real_workspace_path(workspace_dir: Path, candidate_path: str, is_existing_target: bool = True) -> str:
+    clean = normalize_rel(candidate_path)
+    if not clean:
+        return ""
+    if (workspace_dir / clean).exists() or not is_existing_target:
+        return clean
 
-    if exact_path.exists() or not is_existing_target:
-        return clean_target
+    all_files = get_all_workspace_files(workspace_dir)
+    cand_name = Path(clean).name.lower()
+    cand_stem = Path(clean).stem.lower()
 
-    target_name = Path(clean_target).name
-    matches = [
-        p.relative_to(workspace_dir.resolve()).as_posix()
-        for p in workspace_dir.resolve().rglob("*")
-        if p.is_file() and not is_ignored_or_sensitive(p, workspace_dir) and p.name == target_name
+    same_name = [f for f in all_files if Path(f).name.lower() == cand_name]
+    if len(same_name) == 1:
+        return same_name[0]
+    if len(same_name) > 1:
+        return clean
+
+    similar = [
+        f for f in all_files
+        if len(Path(f).stem) >= 4 and len(cand_stem) >= 4
+        and (cand_stem in Path(f).stem.lower() or Path(f).stem.lower() in cand_stem)
     ]
-    if len(matches) == 1:
-        return matches[0]
-    return clean_target
+    return similar[0] if len(similar) == 1 else clean
 
 
 def ground_and_validate_spec(workspace_dir: Path, raw_spec_json: str) -> dict:
@@ -210,9 +265,9 @@ def ground_and_validate_spec(workspace_dir: Path, raw_spec_json: str) -> dict:
             "root_cause": item.get("root_cause", ""),
             "exact_instruction": item.get("exact_instruction", ""),
             "context_files": [
-                resolve_real_workspace_path(workspace_dir, cf, is_existing_target=True)
+                resolve_real_workspace_path(workspace_dir, cf)
                 for cf in item.get("context_files", [])
-                if resolve_real_workspace_path(workspace_dir, cf, is_existing_target=True)
+                if resolve_real_workspace_path(workspace_dir, cf)
             ]
         })
 
@@ -226,44 +281,115 @@ def ground_and_validate_spec(workspace_dir: Path, raw_spec_json: str) -> dict:
         "raw_prd": json.dumps(data, indent=2)
     }
 
-def extract_and_write_file_blocks(workspace_dir: Path, raw_text: str, append: bool = False) -> list[str]:
+
+def _atomic_write(target: Path, text: str):
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def restore_backups(workspace_dir: Path, backups: dict):
+    for rel, original in backups.items():
+        path = validate_path(workspace_dir, rel)
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            _atomic_write(path, original)
+
+
+def extract_and_write_file_blocks(
+    workspace_dir: Path,
+    raw_text: str,
+    append: bool = False,
+    protected: set[str] | None = None,
+    backups: dict | None = None,
+) -> list[str]:
     pattern = re.compile(r"<<<FILE:\s*([^\n>]+?)>>>\s*\n(.*?)\n<<<END>>>", re.DOTALL)
+    protected_norm = {normalize_rel(p) for p in (protected or ())}
+    root = workspace_dir.resolve()
     written = []
+
     for match in pattern.finditer(raw_text):
-        rel_path = match.group(1).strip().strip("`\"'")
+        rel_path = normalize_rel(match.group(1).strip().strip("`\"'"))
         content = match.group(2).strip()
         content = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n", "", content)
         content = re.sub(r"\n```\s*$", "", content)
         try:
             target = validate_path(workspace_dir, rel_path)
+
+            reason = ""
+            if rel_path in protected_norm:
+                reason = "the model only saw a truncated copy of the original file"
+            elif REDACTION_PLACEHOLDER in content:
+                reason = "the output contains a redacted-secret placeholder"
+            elif is_sensitive_file(rel_path) and target.exists():
+                reason = "it is an existing sensitive file"
+            if reason:
+                target = validate_path(workspace_dir, rel_path + ".proposed")
+                console.print(f"[yellow]{escape(f'{rel_path}: not overwritten because {reason}. Saved as {rel_path}.proposed')}[/yellow]")
+
             target.parent.mkdir(parents=True, exist_ok=True)
-            if append and target.exists():
-                existing = target.read_text(encoding="utf-8")
-                target.write_text(f"{existing}\n\n{content}", encoding="utf-8")
+            rel_key = target.relative_to(root).as_posix()
+            existing = target.read_text(encoding="utf-8") if target.exists() else None
+            if backups is not None:
+                backups.setdefault(rel_key, existing)
+
+            if append and existing is not None:
+                _atomic_write(target, f"{existing}\n\n{content}")
             else:
-                target.write_text(content, encoding="utf-8")
-            written.append(str(target.relative_to(workspace_dir)))
+                _atomic_write(target, content)
+            written.append(rel_key)
         except Exception as e:
-            console.print(f"[red]File write error ({escape(rel_path)}): {escape(str(e))}[/red]")
+            console.print(f"[red]{escape(f'File write error ({rel_path}): {e}')}[/red]")
     return written
+
+
+_IMPORT_RE = re.compile(r"""(?:import\s+[\s\S]*?\s+from\s+|import\s+|require\()\s*['"](\.[^'"]+)['"]""")
+_JSX_RE = re.compile(r"</?[A-Za-z][\w.]*[\s/>]|<>|</>")
+_TS_RE = re.compile(
+    r"(?:^\s*(?:export\s+)?(?:interface\s+\w+|type\s+\w+\s*=)"
+    r"|\b(?:const|let|var)\s+\w+\s*:\s*[A-Za-z_][\w<>\[\]|. ]*\s*="
+    r"|\(\s*\w+\s*:\s*(?:string|number|boolean|any|void|unknown)\b"
+    r"|\)\s*:\s*(?:string|number|boolean|void|any|Promise<)(?=[\s=;{,)])"
+    r")",
+    re.MULTILINE,
+)
+_ASSET_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".ttf", ".otf", ".mp3", ".mp4")
+_IMPORT_EXTS = ("", ".js", ".jsx", ".ts", ".tsx", "/index.js", "/index.jsx", "/index.ts", "/index.tsx")
+
+
+def _node_syntax_error(text: str) -> str:
+    node = shutil.which("node")
+    if not node:
+        return ""
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(tmp) / "check.mjs"
+        probe.write_text(text, encoding="utf-8")
+        try:
+            res = subprocess.run([node, "--check", str(probe)], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        except Exception:
+            return ""
+    if res.returncode == 0:
+        return ""
+    lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()][:4]
+    return " | ".join(lines)
+
 
 def verify_written_code(workspace_dir: Path, written_files: list[str]) -> list[str]:
     errors = []
-    import_re = re.compile(r"""(?:import\s+[\s\S]*?\s+from\s+|import\s+|require\()\s*['"](\.[^'"]+)['"]""")
-    ts_in_js_re = re.compile(
-        r"(?:^\s*(?:export\s+)?(?:interface|type)\s+\w+|:\s*(?:Promise<|string\b|number\b|boolean\b|any\b|void\b)\s*[=;,)\n])",
-        re.MULTILINE,
-    )
-    exts = ("", ".js", ".jsx", ".ts", ".tsx", "/index.js", "/index.jsx", "/index.ts", "/index.tsx")
-    has_node = shutil.which("node") is not None
 
     for rel_file in written_files:
         file_path = workspace_dir / rel_file
-        if not file_path.exists():
+        if not file_path.is_file():
             continue
-
         suffix = file_path.suffix.lower()
-        text = file_path.read_text(encoding="utf-8")
+        if suffix not in (".json", ".py", ".js", ".jsx", ".ts", ".tsx"):
+            continue
+        try:
+            text = file_path.read_text(encoding="utf-8")
+        except Exception as e:
+            errors.append(f"{rel_file}: cannot be read as UTF-8 text ({e})")
+            continue
 
         if suffix == ".json":
             try:
@@ -279,22 +405,20 @@ def verify_written_code(workspace_dir: Path, written_files: list[str]) -> list[s
                 errors.append(f"{rel_file}: Python syntax error on line {e.lineno}: {e.msg}")
             continue
 
-        if suffix not in (".js", ".jsx", ".ts", ".tsx"):
-            continue
-
-        for imp_path in import_re.findall(text):
+        for imp_path in sorted(set(_IMPORT_RE.findall(text))):
+            if imp_path.lower().endswith(_ASSET_EXTS):
+                continue
             resolved_base = (file_path.parent / imp_path).resolve()
-            if not any(Path(str(resolved_base) + ext).exists() for ext in exts):
+            if not any(Path(str(resolved_base) + ext).exists() for ext in _IMPORT_EXTS):
                 errors.append(f"{rel_file}: Import path '{imp_path}' does not exist on disk!")
 
-        if suffix in (".js", ".jsx") and ts_in_js_re.search(text):
+        if suffix in (".js", ".jsx") and _TS_RE.search(text):
             errors.append(f"{rel_file}: TypeScript syntax detected inside a {suffix} file!")
 
-        if suffix == ".js" and has_node:
-            res = subprocess.run(["node", "--check", str(file_path)], capture_output=True, text=True)
-            if res.returncode != 0:
-                err_line = (res.stderr or "").strip().splitlines()[:3]
-                errors.append(f"{rel_file}: Node syntax check failed -> {' | '.join(err_line)}")
+        if suffix == ".js" and not _JSX_RE.search(text):
+            node_error = _node_syntax_error(text)
+            if node_error:
+                errors.append(f"{rel_file}: Node syntax check failed -> {node_error}")
 
     return errors
 
@@ -305,7 +429,7 @@ def get_workspace_snapshot(workspace_dir: Path, max_chars: int = 8000) -> str:
     files = sorted(
         [
             p for p in workspace_dir.rglob("*")
-            if p.is_file() and not is_ignored_or_sensitive(p, workspace_dir) and p.name not in ignored_files
+            if p.is_file() and not _is_ignored(workspace_dir, p) and p.name not in ignored_files
         ],
         key=lambda p: (0 if p.name in priority_names else 1, str(p))
     )
@@ -313,10 +437,13 @@ def get_workspace_snapshot(workspace_dir: Path, max_chars: int = 8000) -> str:
         return "Workspace is currently empty."
     snapshot, total = [], 0
     for f in files:
-        rel = str(f.relative_to(workspace_dir))
+        rel = f.relative_to(workspace_dir).as_posix()
+        if is_sensitive_file(rel):
+            snapshot.append(f"--- FILE: {rel} (sensitive, content hidden) ---")
+            continue
         try:
-            text = f.read_text(encoding="utf-8")
-            block = f"--- FILE: {rel} ---\n{text[:1500]}\n"
+            text, _ = read_context_file(f, 1500)
+            block = f"--- FILE: {rel} ---\n{text}\n"
             if total + len(block) > max_chars:
                 snapshot.append(f"--- FILE: {rel} (truncated) ---")
                 continue
@@ -329,56 +456,95 @@ def get_workspace_snapshot(workspace_dir: Path, max_chars: int = 8000) -> str:
 
 def find_missing_visual_assets(workspace_dir: Path) -> list[str]:
     text_exts = {".json", ".js", ".jsx", ".ts", ".tsx", ".html", ".css", ".md"}
-    asset_pattern = re.compile(r"['\"`]((?:\./)?(?:assets|images|img)/[^'\"`\s]+\.(?:png|jpg|jpeg|webp))['\"`]", re.IGNORECASE)
+    asset_pattern = re.compile(r"['\"`]((?:\.{1,2}/)*(?:assets|images|img)/[^'\"`\s]+\.(?:png|jpg|jpeg|webp))['\"`]", re.IGNORECASE)
+    root = workspace_dir.resolve()
     referenced = set()
     for f in workspace_dir.rglob("*"):
-        if f.is_file() and f.suffix.lower() in text_exts and not is_ignored_or_sensitive(f, workspace_dir):
+        if f.is_file() and f.suffix.lower() in text_exts and not _is_ignored(workspace_dir, f):
             try:
                 content = f.read_text(encoding="utf-8")
-                for match in asset_pattern.findall(content):
-                    referenced.add(normalize_rel(match))
             except Exception:
                 continue
+            for match in asset_pattern.findall(content):
+                if match.startswith("."):
+                    try:
+                        referenced.add((f.parent.resolve() / match).resolve().relative_to(root).as_posix())
+                    except ValueError:
+                        continue
+                else:
+                    referenced.add(normalize_rel(match))
     return sorted([rel for rel in referenced if not (workspace_dir / rel).exists()])
 
 
-def execute_python_script(script_path: Path, workspace_dir: Path, timeout: int = 30) -> tuple[bool, str]:
-    safe_env = {
-        k: v for k, v in os.environ.items()
-        if not any(secret in k.upper() for secret in ("KEY", "TOKEN", "SECRET", "PASS"))
-    }
+def _scrubbed_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k in SAFE_ENV_KEYS}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def execute_python_script(workspace_dir: Path, relative_path: str, timeout: int = 30) -> str:
     try:
-        res = subprocess.run(
-            [sys.executable, str(script_path)],
+        target = validate_path(workspace_dir, relative_path)
+    except PermissionError as e:
+        return f"Error: {e}"
+    if not target.is_file():
+        return f"Error: {relative_path} not found."
+    try:
+        result = subprocess.run(
+            [sys.executable, str(target)],
             cwd=str(workspace_dir),
-            env=safe_env,
             capture_output=True,
             text=True,
-            timeout=timeout
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=_scrubbed_env(),
         )
-        output = (res.stdout + "\n" + res.stderr).strip()
-        return res.returncode == 0, output
     except subprocess.TimeoutExpired:
-        return False, f"Execution timed out after {timeout}s (script may be waiting for input or running a server)."
+        return f"TIMEOUT: {relative_path} did not finish within {timeout}s and was stopped."
     except Exception as e:
-        return False, f"Execution error: {e}"
+        return f"Error: could not run {relative_path}: {e}"
+    return f"EXIT CODE: {result.returncode}\nSTDOUT:\n{result.stdout[:4000]}\nSTDERR:\n{result.stderr[:4000]}"
 
-def create_workspace_git_snapshot(workspace_dir: Path, message: str = "chore: pre-agent snapshot") -> bool:
-    if shutil.which("git") is None:
-        return False
+
+def git_available() -> bool:
+    return shutil.which("git") is not None and os.getenv("ARCH_NO_GIT") != "1"
+
+
+def _git(workspace_dir: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-c", "user.name=Arch Studio", "-c", "user.email=arch-studio@localhost", "-c", "commit.gpgsign=false", *args],
+        cwd=str(workspace_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+
+
+def git_snapshot(workspace_dir: Path, message: str, allow_empty: bool = False) -> tuple[bool, str]:
+    if not git_available():
+        return False, "git unavailable or disabled; no snapshot taken"
     try:
-        git_dir = workspace_dir / ".git"
-        if not git_dir.exists():
-            subprocess.run(["git", "init"], cwd=str(workspace_dir), capture_output=True, check=True)
-            subprocess.run(["git", "config", "user.email", "agent@local"], cwd=str(workspace_dir), capture_output=True)
-            subprocess.run(["git", "config", "user.name", "Arch Studio"], cwd=str(workspace_dir), capture_output=True)
-
-        gitignore = workspace_dir / ".gitignore"
-        if not gitignore.exists():
-            gitignore.write_text(".studio_logs/\n__pycache__/\nnode_modules/\n.env\n", encoding="utf-8")
-
-        subprocess.run(["git", "add", "-A"], cwd=str(workspace_dir), capture_output=True, check=True)
-        res = subprocess.run(["git", "commit", "-m", message], cwd=str(workspace_dir), capture_output=True, text=True)
-        return res.returncode == 0
-    except Exception:
-        return False
+        if not (workspace_dir / ".git").exists():
+            init = _git(workspace_dir, "init")
+            if init.returncode != 0:
+                return False, f"git init failed: {init.stderr.strip()}"
+            ignore_file = workspace_dir / ".gitignore"
+            if not ignore_file.exists():
+                ignore_file.write_text(DEFAULT_WORKSPACE_GITIGNORE, encoding="utf-8")
+        _git(workspace_dir, "add", "-A")
+        args = ["commit", "-m", message]
+        if allow_empty:
+            args.append("--allow-empty")
+        commit = _git(workspace_dir, *args)
+        if commit.returncode != 0:
+            if "nothing to commit" in (commit.stdout + commit.stderr).lower():
+                return False, "no changes to snapshot"
+            return False, f"git commit failed: {(commit.stderr or commit.stdout).strip()}"
+        head = _git(workspace_dir, "rev-parse", "--short", "HEAD")
+        return True, head.stdout.strip() or "committed"
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return False, f"git snapshot failed: {e}"

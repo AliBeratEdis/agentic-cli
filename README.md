@@ -18,7 +18,8 @@ Built with [CrewAI](https://github.com/crewAIInc/crewAI), [Ollama](https://ollam
 - **Missing asset detection**: scans code for referenced images (`assets/...png`) that don't exist and queues them for generation.
 - **Full traces**: every agent call is logged to `.studio_logs/` in the workspace (thinking, cleaned output, raw output, prompt, duration).
 - **Bilingual UI**: English and Turkish.
-- **Safe file writes**: all writes are path-validated to stay inside the chosen workspace.
+- **Safe by default**: path-confined writes, secret redaction, `.proposed` files instead of risky overwrites, and git snapshots you can undo.
+- **Verification**: Python via `ast.parse`, JSON parsing, JS/TS relative-import checks, and `node --check` for plain-JS files when Node is installed.
 
 ## How it works
 
@@ -62,7 +63,7 @@ Built with [CrewAI](https://github.com/crewAIInc/crewAI), [Ollama](https://ollam
 ## Installation
 
 ```bash
-git clone https://github.com/AliBeratEdis/agentic-cli.git
+git clone https://github.com/<your-username>/agentic-cli.git
 cd agentic-cli
 
 python -m venv venv
@@ -128,9 +129,9 @@ agentic-cli/
 ├── llm_factory.py        # LLM selection per mode (Ollama / OpenAI / Anthropic)
 ├── workspace_utils.py    # File tree, snapshots, safe writes, verification, tracing
 ├── visual_generator.py   # Image asset generation
-├── image_tools.py        # Optional FLUX.2 / OpenAI image tool (see notes)
 ├── config.py             # Paths, user config, exit/resume prompts
 ├── i18n.py               # English / Turkish strings
+├── tests/                # pytest suite (no LLM / network needed)
 ├── prompts/              # Role prompts (hidden dotfiles)
 │   ├── .architectPrompt.txt
 │   ├── .codePrompt.txt
@@ -151,10 +152,26 @@ The bundled `.codePrompt.txt` and `.companionPrompt.txt` are tuned for **React N
 
 Model sizes, context windows and timeouts are set in `llm_factory.py`.
 
+## Safety features
+
+- **Automatic git snapshots.** Before each run the workspace gets a commit (a repo is created if there is none); after the run, the changes are committed. Undo a run with `git reset --hard HEAD~1` inside the workspace. Disable with `ARCH_NO_GIT=1`. If your workspace already is a git repo, snapshot commits are added to it.
+- **Secrets stay local.** `.env*`, `*.pem`, `*.key`, SSH keys and similar files are never read into model context, and common API-key patterns in other files are redacted before anything is sent to a model (this matters for hybrid / paid modes).
+- **No silent overwrites.** If a file is too large to show the model completely, or the output contains a redaction placeholder, or the target is an existing secrets file, the result is saved as `<file>.proposed` instead of replacing the original.
+- **Path safety.** All writes are confined to the workspace; dotfiles such as `.env` and `.gitignore` keep their names.
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests run without CrewAI, Ollama or any API key (the LLM layer is faked).
+
 ## Notes & known limitations
 
-- **Generated Python is executed.** After the last chunk of a generated `.py` file, the orchestrator runs it (30 s timeout) as a smoke test. Use a dedicated workspace, and don't point it at directories you care about.
-- **Image generation is a placeholder locally.** In `free_local`/`hybrid` modes `visual_generator.py` draws a simple generic PNG with Pillow. Real image generation is available in `full_paid` mode via OpenAI. `image_tools.py` contains a FLUX.2 Klein pipeline, but it's not wired into the orchestrator.
+- **Generated Python can be executed.** After the last chunk of a generated `.py` file, Arch Studio can run it (30 s timeout, no stdin, API keys removed from its environment) as a smoke test. It asks once per run. Control it with `ARCH_RUN_SCRIPTS=0|1`. Still, use a dedicated workspace.
+- **Image generation is a placeholder locally.** In `free_local`/`hybrid` modes `visual_generator.py` draws a simple generic PNG with Pillow. Real image generation is available in `full_paid` mode via OpenAI. A FLUX.2 pipeline is on the roadmap.
 - **Local model quality varies.** Small models can produce invalid plans or code; the fallback plan and self-heal loop exist for this reason, but results improve noticeably with the hybrid mode.
 - Model names in the menu text (`i18n.py`) are descriptive labels; the models actually used are the ones in `llm_factory.py` / `.env`.
 
