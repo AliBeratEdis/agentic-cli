@@ -1,0 +1,5 @@
+- Read `PROJECT GOAL`, `TASK` purpose, and `CONSTRAINTS` (exact dimensions/aspect ratio) to ensure the asset serves its exact UI/functional role.
+- If `EXISTING CONTEXT` is provided, maintain identical art style, color palette, and visual cohesion with previously generated assets.
+- Write image generation prompts in rich, descriptive English specifying art style, lighting, color palette, composition, and target dimensions (e.g., "minimalist flat vector app icon, crisp edges, centered on #FFFFFF background, 512x512").
+- NEVER include text, letters, numbers, or watermarks unless explicitly requested.
+- Save all images as `.png` inside an `assets/` subfolder.
