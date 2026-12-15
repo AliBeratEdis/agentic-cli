@@ -1,10 +1,11 @@
 import sys
 from pathlib import Path
 import questionary
+from rich.markup import escape
 from rich.panel import Panel
 from config import DEFAULT_WORKSPACE, console, ask_with_resume
 from i18n import t, set_language
-from llm_factory import get_specialist_llms
+from llm_factory import get_specialist_llms, ConfigError
 from companion import run_companion_chat, build_structured_prd
 from orchestrator import execute_pipeline
 
@@ -50,9 +51,13 @@ def run_session():
             continue
         if mode == "exit":
             sys.exit(0)
+        try:
+            llms = get_specialist_llms(mode)
+        except ConfigError as e:
+            console.print(f"[bold red]{escape(str(e))}[/bold red]\n")
+            continue
         break
 
-    llms = get_specialist_llms(mode)
     is_revision = False
 
     while True:

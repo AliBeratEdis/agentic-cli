@@ -30,6 +30,7 @@ from workspace_utils import (
     git_snapshot,
 )
 from visual_generator import generate_image_asset
+from llm_factory import CallBudget, BudgetExceeded
 
 MAX_TARGET_CONTEXT_CHARS = 12000
 MAX_CONTEXT_FILE_CHARS = 4000
@@ -151,6 +152,7 @@ def _run_code_with_self_heal(
     base_description: str,
     append: bool,
     protected: set[str] | None = None,
+    budget: CallBudget | None = None,
 ) -> tuple[list[str], float]:
     total_time = 0.0
     current_desc = base_description
@@ -160,6 +162,9 @@ def _run_code_with_self_heal(
     for attempt in range(1, 4):
         if attempt > 1 and backups:
             restore_backups(workspace_dir, backups)
+
+        if budget is not None:
+            budget.charge("CODE")
 
         step_task = Task(description=current_desc, expected_output=f"Completed artifact for {target_file}.", agent=specialist)
         t0 = time.perf_counter()
@@ -224,7 +229,7 @@ def _scripts_allowed(current: bool | None) -> bool:
     return bool(ask_with_resume(lambda: questionary.confirm(t("confirm_run_scripts"), default=False).ask(), t))
 
 
-def _run_specialists(workspace_dir: Path, mode: str, plan_data: dict, grand_goal: str, exclusions: str, code_agent: Agent, doc_agent: Agent):
+def _run_specialists(workspace_dir: Path, mode: str, plan_data: dict, grand_goal: str, exclusions: str, code_agent: Agent, doc_agent: Agent, budget: CallBudget | None = None):
     domains = plan_data.get("domains", {})
     completed_files: dict[str, str] = {}
     task_outputs: dict[str, list[str]] = {}
@@ -260,8 +265,10 @@ def _run_specialists(workspace_dir: Path, mode: str, plan_data: dict, grand_goal
             )
 
             if domain_key == "code_architecture":
-                written, step_elapsed = _run_code_with_self_heal(specialist, workspace_dir, target_file, task_desc, append=(part > 1), protected=protected)
+                written, step_elapsed = _run_code_with_self_heal(specialist, workspace_dir, target_file, task_desc, append=(part > 1), protected=protected, budget=budget)
             else:
+                if budget is not None:
+                    budget.charge("DOC")
                 step_task = Task(description=task_desc, expected_output=f"Completed {target_file}", agent=specialist)
                 t0 = time.perf_counter()
                 step_output = str(Crew(agents=[specialist], tasks=[step_task], process=Process.sequential, tracing=False, verbose=True).kickoff())
@@ -309,6 +316,7 @@ def execute_pipeline(llms: dict, workspace_dir: Path, mode: str, structured_prd:
     grand_goal = structured_prd.get("goal", "Execute requested changes")
     exclusions = structured_prd.get("exclusions", "None")
     is_small_fix = structured_prd.get("is_small_fix", False)
+    budget = CallBudget(mode)
 
     if is_small_fix:
         console.print("[bold green]Fast-Track Active: Small verified revision detected; routing directly to Coding Specialist.[/bold green]")
@@ -330,6 +338,9 @@ def execute_pipeline(llms: dict, workspace_dir: Path, mode: str, structured_prd:
                 "documentation_and_other": []
             }
         }
+        note = budget.describe_worst_case(plan_data)
+        if note:
+            console.print(f"[dim]{escape(note)}[/dim]")
     else:
         architect_agent = Agent(
             role="Capacity-Aware System Architect",
@@ -385,6 +396,7 @@ def execute_pipeline(llms: dict, workspace_dir: Path, mode: str, structured_prd:
                     escape(str(task.get("target_file", "-"))),
                     escape(str(task.get("purpose", "-"))),
                 )
+        table.caption = budget.describe_worst_case(plan_data) or None
         console.print(table)
 
         proceed = ask_with_resume(lambda: questionary.confirm(t("confirm_exec"), default=True).ask(), t)
@@ -398,7 +410,9 @@ def execute_pipeline(llms: dict, workspace_dir: Path, mode: str, structured_prd:
     _print_snapshot_result("Safety snapshot", committed, info)
 
     try:
-        _run_specialists(workspace_dir, mode, plan_data, grand_goal, exclusions, code_agent, doc_agent)
+        _run_specialists(workspace_dir, mode, plan_data, grand_goal, exclusions, code_agent, doc_agent, budget)
+    except BudgetExceeded as e:
+        console.print(f"[bold red]{escape(str(e))}[/bold red]")
     finally:
         done, done_info = git_snapshot(workspace_dir, f"Arch Studio: {str(grand_goal)[:72]}")
         if done:

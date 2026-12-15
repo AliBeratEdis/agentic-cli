@@ -9,7 +9,7 @@ venv/
 *.egg-info/
 
 # Generated output & logs
-workspace/
+/workspace/
 .studio_logs/
 
 # Accidental copies of the user config (the real one lives in your home folder)

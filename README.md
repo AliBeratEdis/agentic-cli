@@ -101,6 +101,8 @@ PAID_ARCHITECT_MODEL=openai/o3-mini
 PAID_CODE_MODEL=anthropic/claude-opus-4-6
 ```
 
+Optional settings (all in `.env` or your shell): `OLLAMA_HOST`, `LOCAL_COMPANION_MODEL`, `LOCAL_ARCHITECT_MODEL`, `LOCAL_CODE_MODEL` (use other Ollama models without editing code), `ARCH_MAX_PAID_CALLS`, `ARCH_RUN_SCRIPTS`, `ARCH_NO_GIT`.
+
 ## Usage
 
 ```bash
@@ -157,6 +159,8 @@ Model sizes, context windows and timeouts are set in `llm_factory.py`.
 - **Automatic git snapshots.** Before each run the workspace gets a commit (a repo is created if there is none); after the run, the changes are committed. Undo a run with `git reset --hard HEAD~1` inside the workspace. Disable with `ARCH_NO_GIT=1`. If your workspace already is a git repo, snapshot commits are added to it.
 - **Secrets stay local.** `.env*`, `*.pem`, `*.key`, SSH keys and similar files are never read into model context, and common API-key patterns in other files are redacted before anything is sent to a model (this matters for hybrid / paid modes).
 - **No silent overwrites.** If a file is too large to show the model completely, or the output contains a redaction placeholder, or the target is an existing secrets file, the result is saved as `<file>.proposed` instead of replacing the original.
+- **Fail-fast configuration.** Before anything runs, Arch Studio checks that Ollama is reachable and that every required local model is installed (and prints the exact `ollama pull` commands if not), and that each paid model has the API key *of its own provider*. Problems are shown as a readable message and you are returned to the mode menu instead of getting a traceback.
+- **Paid-call cap.** In `full_paid` mode the build stage stops after `ARCH_MAX_PAID_CALLS` model calls (default 60, `0` = unlimited). The plan table shows the worst case before you confirm, and work done so far is kept and committed. Hybrid mode only pays for the Architect, which is limited to 3 attempts.
 - **Path safety.** All writes are confined to the workspace; dotfiles such as `.env` and `.gitignore` keep their names.
 
 ## Development
