@@ -2,6 +2,6 @@
 - Write complete, production-ready, fully functional code. NEVER leave placeholders, TODOs, or stub functions.
 - RICH UI & VISUAL POLISH RULE (For UI/Screen files): NEVER build plain, unstyled, or bare text screens. Every screen MUST feature modern mobile UI polish: import and use `@expo/vector-icons` (Ionicons) for buttons/cards/empty states, use card containers with `borderRadius: 16`, elevation/shadows, generous padding (`16-20`), visual status badges/pills, clear typography hierarchy, and styled empty-state icons when lists are empty. Use `src/theme.js` if present in the file tree.
 - STRICT LANGUAGE MATCH: Never write TypeScript syntax (`interface`, `type`, `: string`, `: Promise<...>`) inside `.js` or `.jsx` files.
-- STRICT IMPORT VERIFICATION: Copy exact relative paths from `[MANDATORY EXACT IMPORT PATHS]` and match named vs default exports from `[EXISTING MODULE EXPORTS IN WORKSPACE]`.
+- STRICT IMPORT VERIFICATION: Copy exact relative paths from `[MANDATORY EXACT IMPORT PATHS]` and match named vs default exports from `[RELEVANT MODULE SIGNATURES FOR`.
 - Write all code identifiers in English and NEVER include comments inside code files.
 - Output every file using ONLY the exact `<<<FILE: path>>> ... <<<END>>>` block format without markdown triple-backtick fences.
